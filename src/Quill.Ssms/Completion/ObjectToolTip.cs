@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel.Composition;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
@@ -219,15 +220,18 @@ namespace Quill.Ssms.CodeCompletion
             {
                 button.Background = colors.Hover;
                 if (done == null) icon.Stroke = colors.Text;
+                QuillHost.LogOnce("copy-button-reached:" + Host(button), "Copy button: the mouse reached it in " + Host(button));
             };
             button.MouseLeave += (s, e) =>
             {
                 button.Background = Brushes.Transparent;
                 if (done == null) icon.Stroke = colors.Dim;
             };
-            button.MouseLeftButtonDown += (s, e) =>
+            // On the way down, and even when handled: the list's tooltip takes the mouse before the button sees it.
+            button.AddHandler(UIElement.PreviewMouseLeftButtonDownEvent, (MouseButtonEventHandler)((s, e) =>
             {
                 e.Handled = true;
+                QuillHost.LogOnce("copy-button-clicked:" + Host(button), "Copy button: clicked in " + Host(button));
                 if (!CopyColumns(o)) return;
                 icon.Data = CheckShape;
                 icon.Stroke = colors.Link;
@@ -241,8 +245,16 @@ namespace Quill.Ssms.CodeCompletion
                     icon.Stroke = button.IsMouseOver ? colors.Text : colors.Dim;
                 };
                 done.Start();
-            };
+            }), true);
             return button;
+        }
+
+        /// <summary>Where the panel is shown, for the log: the list's tooltip or Quick Info.</summary>
+        private static string Host(DependencyObject node)
+        {
+            for (int depth = 0; node is Visual && depth < 64; depth++, node = VisualTreeHelper.GetParent(node))
+                if (node is ToolTip) return "the list's tooltip";
+            return "Quick Info";
         }
 
         private const int GWL_EXSTYLE = -20;
@@ -253,6 +265,33 @@ namespace Quill.Ssms.CodeCompletion
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern int SetWindowLong(IntPtr hwnd, int index, int value);
+
+        private const int WM_STYLECHANGING = 0x007C;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct STYLESTRUCT
+        {
+            public int styleOld;
+            public int styleNew;
+        }
+
+        /// <summary>The tooltip windows already kept clickable (one hook each; the window may outlive a panel).</summary>
+        private static readonly ConditionalWeakTable<HwndSource, object> Hooked = new ConditionalWeakTable<HwndSource, object>();
+
+        /// <summary>Keeps WS_EX_TRANSPARENT from coming back on a tooltip window made clickable.</summary>
+        private static IntPtr KeepClickable(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_STYLECHANGING && wParam.ToInt64() == GWL_EXSTYLE && lParam != IntPtr.Zero)
+            {
+                var change = (STYLESTRUCT)Marshal.PtrToStructure(lParam, typeof(STYLESTRUCT));
+                if ((change.styleNew & WS_EX_TRANSPARENT) != 0)
+                {
+                    change.styleNew &= ~WS_EX_TRANSPARENT;
+                    Marshal.StructureToPtr(change, lParam, false);
+                }
+            }
+            return IntPtr.Zero;
+        }
 
         /// <summary>
         /// The list's tooltip is a WPF ToolTip, which lets the mouse through twice over: its window has
@@ -267,8 +306,14 @@ namespace Quill.Ssms.CodeCompletion
                 try
                 {
                     if (!(PresentationSource.FromVisual(root) is HwndSource source) || source.Handle == IntPtr.Zero) return;
+                    if (!Hooked.TryGetValue(source, out _))
+                    {
+                        Hooked.Add(source, null);
+                        source.AddHook(KeepClickable);
+                    }
                     int style = GetWindowLong(source.Handle, GWL_EXSTYLE);
                     if ((style & WS_EX_TRANSPARENT) != 0) SetWindowLong(source.Handle, GWL_EXSTYLE, style & ~WS_EX_TRANSPARENT);
+                    QuillHost.LogOnce("object-tooltip-window:" + Host(root), $"Object tooltip: window in {Host(root)} was {((style & WS_EX_TRANSPARENT) != 0 ? "" : "not ")}click-through (extended style 0x{style:X8})");
 
                     var chain = new List<UIElement>();
                     for (DependencyObject node = root; node != null; node = node is Visual ? VisualTreeHelper.GetParent(node) : null)
